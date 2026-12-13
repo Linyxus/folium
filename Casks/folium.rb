@@ -1,6 +1,6 @@
 cask "folium" do
-  version "0.1.8"
-  sha256 "71cf768991bc53e6687d92550ee1dec7233b2b5f43160e6db9290db98a609544"
+  version "0.1.9"
+  sha256 "860474763391a880e1b2d83c1ca6ef8a5211b97ca5da34c9dfef1f226a59ae88"
 
   url "https://github.com/Linyxus/folium/releases/download/v#{version}/Folium.dmg"
   name "Folium"

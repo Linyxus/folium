@@ -13,7 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSArray, NSNotification, NSNotificationCenter, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSUndoManager,
+    NSPoint, NSRect, NSSize, NSString, NSUndoManager, NSValue,
 };
 use objc2_pdf_kit::{
     PDFAnnotation, PDFAnnotationSubtypeHighlight, PDFDocument, PDFPage, PDFSelection, PDFView,
@@ -209,22 +209,7 @@ define_class!(
             let selection = unsafe { self.currentSelection() };
             let Some(selection) = selection else { return };
 
-            let color = NSColor::yellowColor();
-            let pages = unsafe { selection.pages() };
-            for i in 0..pages.count() {
-                let page = pages.objectAtIndex(i);
-                let bounds = unsafe { selection.boundsForPage(&page) };
-                let annotation = unsafe {
-                    PDFAnnotation::initWithBounds_forType_withProperties(
-                        PDFAnnotation::alloc(),
-                        bounds,
-                        &PDFAnnotationSubtypeHighlight,
-                        None,
-                    )
-                };
-                unsafe { annotation.setColor(&color) };
-                self.perform_add_annotation(annotation, page);
-            }
+            self.add_highlights_for_selection(&selection);
             unsafe { self.clearSelection() };
         }
 
@@ -233,26 +218,7 @@ define_class!(
             let selection = unsafe { self.currentSelection() };
             let Some(selection) = selection else { return };
 
-            let color = NSColor::yellowColor();
-            let pages = unsafe { selection.pages() };
-            let mut first_annotation: Option<Retained<PDFAnnotation>> = None;
-            for i in 0..pages.count() {
-                let page = pages.objectAtIndex(i);
-                let bounds = unsafe { selection.boundsForPage(&page) };
-                let annotation = unsafe {
-                    PDFAnnotation::initWithBounds_forType_withProperties(
-                        PDFAnnotation::alloc(),
-                        bounds,
-                        &PDFAnnotationSubtypeHighlight,
-                        None,
-                    )
-                };
-                unsafe { annotation.setColor(&color) };
-                self.perform_add_annotation(annotation.clone(), page);
-                if first_annotation.is_none() {
-                    first_annotation = Some(annotation);
-                }
-            }
+            let first_annotation = self.add_highlights_for_selection(&selection);
             unsafe { self.clearSelection() };
 
             if let Some(annotation) = first_annotation {
@@ -1484,6 +1450,102 @@ impl FoliumPDFView {
 
     fn upcast_to_any_object(&self) -> &AnyObject {
         unsafe { &*(self as *const Self as *const AnyObject) }
+    }
+
+    /// Adds one highlight annotation per page for `selection` and returns the
+    /// first one (in page order).
+    ///
+    /// The highlight follows the selected text line by line. A selection's
+    /// `boundsForPage` is the *union* of everything selected on that page, so
+    /// for a selection running from mid-line to mid-line it covers both lines
+    /// in full. That rectangle is still the right annotation `bounds`, but the
+    /// painted area has to come from `quadrilateralPoints`: one quad per line.
+    fn add_highlights_for_selection(
+        &self,
+        selection: &PDFSelection,
+    ) -> Option<Retained<PDFAnnotation>> {
+        // Per-line rects in page space, grouped by page in first-seen order.
+        let mut per_page: Vec<(Retained<PDFPage>, Vec<NSRect>)> = Vec::new();
+        let lines = unsafe { selection.selectionsByLine() };
+        for i in 0..lines.count() {
+            let line = lines.objectAtIndex(i);
+            let line_pages = unsafe { line.pages() };
+            for j in 0..line_pages.count() {
+                let page = line_pages.objectAtIndex(j);
+                let rect = unsafe { line.boundsForPage(&page) };
+                if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                    continue;
+                }
+                match per_page
+                    .iter_mut()
+                    .find(|(p, _)| Retained::as_ptr(p) == Retained::as_ptr(&page))
+                {
+                    Some((_, rects)) => rects.push(rect),
+                    None => per_page.push((page, vec![rect])),
+                }
+            }
+        }
+
+        // No usable per-line geometry: fall back to the plain bounding box.
+        if per_page.is_empty() {
+            let pages = unsafe { selection.pages() };
+            for i in 0..pages.count() {
+                let page = pages.objectAtIndex(i);
+                let rect = unsafe { selection.boundsForPage(&page) };
+                per_page.push((page, vec![rect]));
+            }
+        }
+
+        let color = NSColor::yellowColor();
+        let mut first_annotation: Option<Retained<PDFAnnotation>> = None;
+        for (page, rects) in per_page {
+            let min_x = rects.iter().map(|r| r.origin.x).fold(f64::INFINITY, f64::min);
+            let min_y = rects.iter().map(|r| r.origin.y).fold(f64::INFINITY, f64::min);
+            let max_x = rects
+                .iter()
+                .map(|r| r.origin.x + r.size.width)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let max_y = rects
+                .iter()
+                .map(|r| r.origin.y + r.size.height)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let bounds = NSRect::new(
+                NSPoint::new(min_x, min_y),
+                NSSize::new(max_x - min_x, max_y - min_y),
+            );
+
+            // PDFKit wants four points per quad in a "Z" order (top-left,
+            // top-right, bottom-left, bottom-right), relative to the
+            // annotation's bounds origin rather than in absolute page space.
+            let mut quads: Vec<Retained<NSValue>> = Vec::with_capacity(rects.len() * 4);
+            for r in &rects {
+                let left = r.origin.x - min_x;
+                let right = r.origin.x + r.size.width - min_x;
+                let bottom = r.origin.y - min_y;
+                let top = r.origin.y + r.size.height - min_y;
+                for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+                    quads.push(unsafe { NSValue::valueWithPoint(NSPoint::new(x, y)) });
+                }
+            }
+
+            let annotation = unsafe {
+                PDFAnnotation::initWithBounds_forType_withProperties(
+                    PDFAnnotation::alloc(),
+                    bounds,
+                    &PDFAnnotationSubtypeHighlight,
+                    None,
+                )
+            };
+            unsafe {
+                annotation.setQuadrilateralPoints(Some(&NSArray::from_retained_slice(&quads)));
+                annotation.setColor(&color);
+            }
+            self.perform_add_annotation(annotation.clone(), page);
+            if first_annotation.is_none() {
+                first_annotation = Some(annotation);
+            }
+        }
+        first_annotation
     }
 
     fn perform_add_annotation(
